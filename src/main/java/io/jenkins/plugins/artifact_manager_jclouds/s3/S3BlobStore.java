@@ -25,6 +25,7 @@
 package io.jenkins.plugins.artifact_manager_jclouds.s3;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -54,14 +55,12 @@ import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.DataBoundConstructor;
 
-import com.cloudbees.jenkins.plugins.awscredentials.AmazonWebServicesCredentials;
 import com.google.common.base.Supplier;
 
 import hudson.Extension;
 import hudson.Util;
 import io.jenkins.plugins.artifact_manager_jclouds.BlobStoreProvider;
 import io.jenkins.plugins.artifact_manager_jclouds.BlobStoreProviderDescriptor;
-import io.jenkins.plugins.aws.global_configuration.CredentialsAwsGlobalConfiguration;
 import org.jenkinsci.Symbol;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
@@ -161,42 +160,30 @@ public class S3BlobStore extends BlobStoreProvider {
      * @throws IOException in case of error.
      */
     private Supplier<Credentials> getCredentialsSupplier() throws IOException {
-        // get user credentials from env vars, profiles,...
-        String accessKeyId;
-        String secretKey;
-        String sessionToken;
-        if (getConfiguration().getDisableSessionToken()) {
-            AmazonWebServicesCredentials amazonWebServicesCredentials = CredentialsAwsGlobalConfiguration.get().getCredentials();
-            if (amazonWebServicesCredentials == null) {
-                throw new IOException("No static AWS credentials found");
+        resolveJcloudsCredentials();
+        return () -> {
+            try {
+                return resolveJcloudsCredentials();
+            } catch (IOException x) {
+                throw new UncheckedIOException("Failed to resolve AWS credentials", x);
             }
-            AwsCredentials awsCredentials = amazonWebServicesCredentials.resolveCredentials();
-            accessKeyId = awsCredentials.accessKeyId();
-            secretKey = awsCredentials.secretAccessKey();
-            sessionToken = "";
-        } else {
-            AwsSessionCredentials awsSessionCredentials = CredentialsAwsGlobalConfiguration.get()
-                    .sessionCredentials(getRegion(), CredentialsAwsGlobalConfiguration.get().getCredentialsId());
-            if(awsSessionCredentials != null ) {
-                accessKeyId = awsSessionCredentials.accessKeyId();
-                secretKey = awsSessionCredentials.secretAccessKey();
-                sessionToken = awsSessionCredentials.sessionToken();
-            } else {
-                throw new IOException("No session AWS credentials found");
-            }
-        }
+        };
+    }
 
+    private SessionCredentials resolveJcloudsCredentials() throws IOException {
+        AwsCredentials awsCredentials = getConfiguration().resolveAwsCredentials(getConfiguration().getDisableSessionToken());
+        String sessionToken = "";
+        if (awsCredentials instanceof AwsSessionCredentials) {
+            sessionToken = ((AwsSessionCredentials) awsCredentials).sessionToken();
+        }
         if (BREAK_CREDS) {
             sessionToken = "<broken>";
         }
-
-        SessionCredentials sessionCredentials = SessionCredentials.builder()
-                .accessKeyId(accessKeyId)
-                .secretAccessKey(secretKey)
+        return SessionCredentials.builder()
+                .accessKeyId(awsCredentials.accessKeyId())
+                .secretAccessKey(awsCredentials.secretAccessKey())
                 .sessionToken(sessionToken)
                 .build();
-
-        return () -> sessionCredentials;
     }
 
     @NonNull
@@ -212,11 +199,11 @@ public class S3BlobStore extends BlobStoreProvider {
         }
     }
 
-    public S3Presigner getS3Presigner(S3Client s3Client) {
+    public S3Presigner getS3Presigner(S3Client s3Client) throws IOException {
         String customEndpoint = getConfiguration().getResolvedCustomEndpoint();
         S3Presigner.Builder presignerBuilder = S3Presigner.builder()
                 .fipsEnabled(FIPS140.useCompliantAlgorithms())
-                .credentialsProvider(CredentialsAwsGlobalConfiguration.get().getCredentials())
+                .credentialsProvider(getConfiguration().getAwsCredentialsProvider(getConfiguration().getDisableSessionToken()))
                 .s3Client(s3Client);
         if (StringUtils.isNotBlank(customEndpoint)) {
             presignerBuilder.endpointOverride(URI.create(customEndpoint));
