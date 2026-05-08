@@ -25,11 +25,18 @@
 package io.jenkins.plugins.artifact_manager_jclouds.s3;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
+import com.cloudbees.jenkins.plugins.awscredentials.AmazonWebServicesCredentials;
 import jenkins.util.SystemProperties;
 import org.apache.commons.lang.StringUtils;
 import org.kohsuke.stapler.DataBoundSetter;
@@ -55,8 +62,11 @@ import io.jenkins.plugins.aws.global_configuration.CredentialsAwsGlobalConfigura
 import jenkins.model.Jenkins;
 import jenkins.security.FIPS140;
 import org.jenkinsci.Symbol;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.SdkSystemSetting;
 import software.amazon.awssdk.regions.Region;
@@ -347,19 +357,137 @@ public final class S3BlobStoreConfig extends AbstractAwsGlobalConfiguration {
         return Region.of(regionStr);
     }
 
-    private S3ClientBuilder getAmazonS3ClientBuilderWithCredentials(boolean disableSessionToken) throws IOException, URISyntaxException {
-        S3ClientBuilder builder = getAmazonS3ClientBuilder();
+    AwsCredentialsProvider getAwsCredentialsProvider(boolean disableSessionToken) throws IOException {
+        resolveAwsCredentials(disableSessionToken);
+        return () -> {
+            try {
+                return resolveAwsCredentials(disableSessionToken);
+            } catch (IOException x) {
+                throw new UncheckedIOException("Failed to resolve AWS credentials", x);
+            }
+        };
+    }
+
+    @VisibleForTesting
+    AwsCredentials resolveAwsCredentials(boolean disableSessionToken) throws IOException {
         if (disableSessionToken) {
-            builder = builder.credentialsProvider(CredentialsAwsGlobalConfiguration.get().getCredentials());
-        } else {
-            AwsSessionCredentials awsSessionCredentials = CredentialsAwsGlobalConfiguration.get()
-                    .sessionCredentials(getRegion().id(), CredentialsAwsGlobalConfiguration.get().getCredentialsId());
-            if(awsSessionCredentials != null ) {
-                builder.credentialsProvider(StaticCredentialsProvider.create(awsSessionCredentials));
-            } else {
-                throw new IOException("No session AWS credentials found");
+            return resolveStaticAwsCredentials();
+        }
+        return resolveSessionCredentials(getRegion().id());
+    }
+
+    private AwsCredentials resolveStaticAwsCredentials() throws IOException {
+        AwsCredentials sharedCredentials = resolveSharedFileCredentials(false);
+        if (sharedCredentials != null) {
+            return AwsBasicCredentials.create(sharedCredentials.accessKeyId(), sharedCredentials.secretAccessKey());
+        }
+        AmazonWebServicesCredentials amazonWebServicesCredentials = CredentialsAwsGlobalConfiguration.get().getCredentials();
+        if (amazonWebServicesCredentials == null) {
+            throw new IOException("No static AWS credentials found");
+        }
+        AwsCredentials awsCredentials = amazonWebServicesCredentials.resolveCredentials();
+        return AwsBasicCredentials.create(awsCredentials.accessKeyId(), awsCredentials.secretAccessKey());
+    }
+
+    @VisibleForTesting
+    AwsSessionCredentials resolveSessionCredentials(String region) throws IOException {
+        if (Util.fixEmpty(CredentialsAwsGlobalConfiguration.get().getCredentialsId()) == null) {
+            AwsSessionCredentials sharedCredentials = resolveSharedFileSessionCredentials();
+            if (sharedCredentials != null) {
+                return sharedCredentials;
+            }
+            AwsSessionCredentials webIdentityCredentials = resolveWebIdentitySessionCredentials();
+            if (webIdentityCredentials != null) {
+                return webIdentityCredentials;
             }
         }
+        AwsSessionCredentials awsSessionCredentials = CredentialsAwsGlobalConfiguration.get()
+                .sessionCredentials(region, CredentialsAwsGlobalConfiguration.get().getCredentialsId());
+        if (awsSessionCredentials == null) {
+            throw new IOException("No session AWS credentials found");
+        }
+        return awsSessionCredentials;
+    }
+
+    private AwsSessionCredentials resolveSharedFileSessionCredentials() throws IOException {
+        AwsCredentials awsCredentials = resolveSharedFileCredentials(true);
+        return awsCredentials instanceof AwsSessionCredentials ? (AwsSessionCredentials) awsCredentials : null;
+    }
+
+    private AwsSessionCredentials resolveWebIdentitySessionCredentials() {
+        if (Util.fixEmptyAndTrim(System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE")) == null
+                || Util.fixEmptyAndTrim(System.getenv("AWS_ROLE_ARN")) == null) {
+            return null;
+        }
+        AwsCredentials awsCredentials = WebIdentityTokenFileCredentialsProvider.create().resolveCredentials();
+        return awsCredentials instanceof AwsSessionCredentials ? (AwsSessionCredentials) awsCredentials : null;
+    }
+
+    private AwsCredentials resolveSharedFileCredentials(boolean requireSessionToken) throws IOException {
+        String sharedCredentialsFile = Util.fixEmptyAndTrim(System.getenv("AWS_SHARED_CREDENTIALS_FILE"));
+        if (sharedCredentialsFile == null) {
+            return null;
+        }
+        return loadSharedFileCredentials(Paths.get(sharedCredentialsFile), getAwsProfileName(), requireSessionToken);
+    }
+
+    @VisibleForTesting
+    static AwsCredentials loadSharedFileCredentials(Path path, String profileName, boolean requireSessionToken) throws IOException {
+        Map<String, String> profileEntries = loadSharedFileProfile(path, profileName);
+        String accessKeyId = Util.fixEmptyAndTrim(profileEntries.get("aws_access_key_id"));
+        String secretAccessKey = Util.fixEmptyAndTrim(profileEntries.get("aws_secret_access_key"));
+        String sessionToken = Util.fixEmptyAndTrim(profileEntries.get("aws_session_token"));
+        if (sessionToken == null) {
+            sessionToken = Util.fixEmptyAndTrim(profileEntries.get("aws_security_token"));
+        }
+        if (accessKeyId == null || secretAccessKey == null) {
+            return null;
+        }
+        if (requireSessionToken) {
+            return sessionToken == null ? null : AwsSessionCredentials.create(accessKeyId, secretAccessKey, sessionToken);
+        }
+        return AwsBasicCredentials.create(accessKeyId, secretAccessKey);
+    }
+
+    @VisibleForTesting
+    static Map<String, String> loadSharedFileProfile(Path path, String profileName) throws IOException {
+        Map<String, String> profileEntries = new LinkedHashMap<>();
+        if (!Files.isRegularFile(path)) {
+            return profileEntries;
+        }
+        String currentProfile = null;
+        for (String rawLine : Files.readAllLines(path)) {
+            String line = rawLine.trim();
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) {
+                continue;
+            }
+            if (line.startsWith("[") && line.endsWith("]")) {
+                currentProfile = line.substring(1, line.length() - 1).trim();
+                continue;
+            }
+            if (!profileName.equals(currentProfile)) {
+                continue;
+            }
+            int separator = line.indexOf('=');
+            if (separator < 0) {
+                continue;
+            }
+            profileEntries.put(line.substring(0, separator).trim(), line.substring(separator + 1).trim());
+        }
+        return profileEntries;
+    }
+
+    private String getAwsProfileName() {
+        String profileName = Util.fixEmptyAndTrim(System.getenv("AWS_PROFILE"));
+        if (profileName == null) {
+            profileName = Util.fixEmptyAndTrim(System.getenv("AWS_DEFAULT_PROFILE"));
+        }
+        return profileName != null ? profileName : "default";
+    }
+
+    private S3ClientBuilder getAmazonS3ClientBuilderWithCredentials(boolean disableSessionToken) throws IOException, URISyntaxException {
+        S3ClientBuilder builder = getAmazonS3ClientBuilder();
+        builder = builder.credentialsProvider(getAwsCredentialsProvider(disableSessionToken));
         return builder;
     }
 

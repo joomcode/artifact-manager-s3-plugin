@@ -1,10 +1,13 @@
 package io.jenkins.plugins.artifact_manager_jclouds.s3;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.logging.Logger;
 
 import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.jvnet.hudson.test.JenkinsRule;
 import io.jenkins.plugins.artifact_manager_jclouds.BlobStoreProvider;
 import io.jenkins.plugins.artifact_manager_jclouds.JCloudsArtifactManagerFactory;
@@ -13,11 +16,15 @@ import hudson.model.Failure;
 import hudson.util.FormValidation;
 import jenkins.model.ArtifactManagerConfiguration;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.regions.Region;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -36,6 +43,9 @@ public class S3BlobStoreConfigTest {
 
     @Rule
     public JenkinsRule j = new JenkinsRule();
+
+    @Rule
+    public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
     public void checkConfigurationManually() throws Exception {
@@ -169,5 +179,35 @@ public class S3BlobStoreConfigTest {
         S3BlobStoreConfig descriptor = S3BlobStoreConfig.get();
         assertEquals(descriptor.doCheckUseHttp(true).kind , FormValidation.Kind.OK);
         assertEquals(descriptor.doCheckUseHttp(false).kind , FormValidation.Kind.OK);
+    }
+
+    @Test
+    public void loadSharedFileCredentialsReadsLatestSessionToken() throws Exception {
+        Path credentialsFile = tmp.newFile("aws-credentials").toPath();
+
+        Files.writeString(credentialsFile, "[default]\naws_access_key_id=first-key\naws_secret_access_key=first-secret\naws_session_token=first-token\n");
+        AwsCredentials initial = S3BlobStoreConfig.loadSharedFileCredentials(credentialsFile, "default", true);
+        assertEquals("first-key", initial.accessKeyId());
+        assertEquals("first-secret", initial.secretAccessKey());
+        assertEquals("first-token", ((AwsSessionCredentials) initial).sessionToken());
+
+        Files.writeString(credentialsFile, "[default]\naws_access_key_id=second-key\naws_secret_access_key=second-secret\naws_session_token=second-token\n");
+        AwsCredentials rotated = S3BlobStoreConfig.loadSharedFileCredentials(credentialsFile, "default", true);
+        assertEquals("second-key", rotated.accessKeyId());
+        assertEquals("second-secret", rotated.secretAccessKey());
+        assertEquals("second-token", ((AwsSessionCredentials) rotated).sessionToken());
+    }
+
+    @Test
+    public void loadSharedFileCredentialsReturnsBasicCredentialsWithoutToken() throws Exception {
+        Path credentialsFile = tmp.newFile("aws-basic-credentials").toPath();
+
+        Files.writeString(credentialsFile, "[default]\naws_access_key_id=static-key\naws_secret_access_key=static-secret\n");
+
+        AwsCredentials staticCredentials = S3BlobStoreConfig.loadSharedFileCredentials(credentialsFile, "default", false);
+        assertThat(staticCredentials, instanceOf(AwsBasicCredentials.class));
+        assertEquals("static-key", staticCredentials.accessKeyId());
+        assertEquals("static-secret", staticCredentials.secretAccessKey());
+        assertNull(S3BlobStoreConfig.loadSharedFileCredentials(credentialsFile, "default", true));
     }
 }
